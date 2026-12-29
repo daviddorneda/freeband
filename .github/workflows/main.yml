@@ -1,0 +1,23 @@
+name: Build Freeband IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # build-ipa.sh cuenta commits para el build number
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build unsigned IPA
+        run: sh tools/build-ipa.sh
+        working-directory: ios
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Freeband build ${{ github.run_number }}
+          files: ios/build/Freeband.ipa
