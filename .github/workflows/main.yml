@@ -5,13 +5,13 @@ permissions:
   contents: write
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: self-hosted        # tu Mac Mini
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0   # build-ipa.sh cuenta commits para el build number
+          fetch-depth: 0
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: brew install xcodegen || true
       - name: Build unsigned IPA
         run: sh tools/build-ipa.sh
         working-directory: ios
