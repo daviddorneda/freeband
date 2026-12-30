@@ -184,6 +184,38 @@ final class HealthExportService: ObservableObject {
                     processed += 1
                 }
             }
+
+            // Workouts: a separate idempotent pass (HKWorkout), outside the sample reconciliation ledger.
+            var workoutsSaved = 0
+            if enabled, available, writer.workoutAuthorized {
+                for band in bands {
+                    guard current == generation, enabled, available, !Task.isCancelled else { return }
+                    guard let namespace = band.healthExportNamespace else { continue }
+                    let bandID = band.id
+                    let workouts = try context.fetch(FetchDescriptor<Workout>()).filter {
+                        $0.bandID == bandID && ($0.healthExportedAt == nil || $0.healthExportedAt! < $0.updatedAt)
+                    }
+                    let minuteDays = try context.fetch(FetchDescriptor<MinuteDay>()).filter { $0.bandID == bandID }
+                    for w in workouts {
+                        guard current == generation, enabled, available, !Task.isCancelled else { return }
+                        guard w.start < w.end else { continue }
+                        let identifier = "freeband.v1.\(namespace.uuidString.lowercased()).workout.\(Int64(w.start.timeIntervalSince1970.rounded()))"
+                        let hr: [(Date, Int)] = minuteDays
+                            .flatMap { HealthExportMapping.minutes($0.series, namespace: namespace, eligible: true) }
+                            .filter { $0.kind == .heartRate && $0.start >= w.start && $0.start < w.end }
+                            .map { ($0.start, $0.value) }
+                        do {
+                            try await writer.saveWorkout(identifier: identifier, sport: w.sport, start: w.start, end: w.end,
+                                                         activeSeconds: w.activeSeconds,
+                                                         energyKcal: w.calories ?? w.totalCalories, distanceMeters: w.distanceMeters,
+                                                         heartRate: hr,
+                                                         version: max(1, Int(w.updatedAt.timeIntervalSince1970)))
+                            w.healthExportedAt = Date(); try context.save()
+                            savedCount += 1; workoutsSaved += 1
+                        } catch { withheld = true }
+                    }
+                }
+            }
             if !failedKinds.isEmpty { status = String(localized: "Partial Apple Health sync: \(savedCount) records written. A Health write or removal failed; try again.") }
             else if identityConflict { status = String(localized: "Apple Health sync incomplete: \(savedCount) records written, \(deletedCount) removed. Bands with matching identifiers need attention.") }
             else if incompleteSource {
@@ -201,7 +233,7 @@ final class HealthExportService: ObservableObject {
                 let steps = writtenByKind[.steps, default: 0], heart = writtenByKind[.heartRate, default: 0]
                 let resting = writtenByKind[.restingHeartRate, default: 0], oxygen = writtenByKind[.oxygen, default: 0]
                 let sleep = writtenByKind[.sleep, default: 0]
-                status = (status ?? "") + "\n" + String(localized: "Written: steps \(steps), heart rate \(heart), resting heart rate \(resting), oxygen \(oxygen), sleep \(sleep).")
+                status = (status ?? "") + "\n" + String(localized: "Written: steps \(steps), heart rate \(heart), resting heart rate \(resting), oxygen \(oxygen), sleep \(sleep), workouts \(workoutsSaved).")
             }
         } catch {
             if let error = error as? HKError, error.code == .errorHealthDataRestricted {
@@ -343,6 +375,14 @@ final class HealthExportService: ObservableObject {
         }
         let sleepSamples = result.filter { $0.kind == .sleep }.sorted { $0.start < $1.start }
         for index in sleepSamples.indices.dropFirst() where sleepSamples[index].start < sleepSamples[index - 1].end { return nil }
+        // The workout export owns heart rate within each workout window (associated to the workout),
+        // so drop it from the day projection to avoid writing and storing it twice.
+        let workoutWindows = try context.fetch(FetchDescriptor<Workout>()).filter { $0.bandID == id }.map { ($0.start, $0.end) }
+        if !workoutWindows.isEmpty {
+            result.removeAll { sample in
+                sample.kind == .heartRate && workoutWindows.contains { sample.start >= $0.0 && sample.start < $0.1 }
+            }
+        }
         guard Set(result.map(\.identifier)).count == result.count else { return nil }
         return result
     }

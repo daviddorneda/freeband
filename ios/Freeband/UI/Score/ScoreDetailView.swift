@@ -4,6 +4,7 @@ import SwiftUI
 /// One template for Sleep, Recovery and Strain: a big arc, one sentence from the top
 /// contributors, the contributors against their baselines, the trend and how it is calculated.
 /// Strain adds its zone bar and an hourly view; Sleep adds a compact night.
+@MainActor
 struct ScoreDetailView: View {
     let kind: ScoreKind
     let day: DayKey

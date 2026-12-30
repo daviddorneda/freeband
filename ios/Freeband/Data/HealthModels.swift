@@ -273,6 +273,7 @@ final class Workout {
     var load: Int?
     var vitality: Int?
     var updatedAt: Date = Date()
+    var healthExportedAt: Date? = nil
 
     init(bandID: UUID, draft d: WorkoutDraft) {
         self.bandID = bandID

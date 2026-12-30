@@ -35,6 +35,7 @@ struct SettingsView: View {
     @Query(sort: \Band.addedAt) private var bands: [Band]
     @Query private var hooks: [Webhook]
     @AppStorage(AppearanceSetting.storageKey) private var appearance = AppearanceSetting.system.rawValue
+    @AppStorage("clearBandAfterSync") private var clearBandAfterSync = false
     @State private var share: ShareItem?
     @State private var exportError: String?
 
@@ -73,6 +74,11 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.fbRow)
                         .disabled(model.ingestBusy)
+                        ListRow(title: String(localized: "Clear band after sync"),
+                                subtitle: String(localized: "Delete each activity file from the watch once Freeband has stored it. This watch needs it to hand over all its files (sleep, workouts); Mi Fitness won't get those files afterwards."),
+                                systemImage: "trash",
+                                accessory: .toggle($clearBandAfterSync),
+                                showsDivider: true)
                         ListRow(title: String(localized: "Demo data"),
                                 subtitle: String(localized: "30 made-up days. Your own data stays as it is."),
                                 systemImage: "sparkles",

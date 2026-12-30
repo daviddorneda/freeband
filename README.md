@@ -1,181 +1,112 @@
 <img src="docs/img/icon.png" width="96" height="96" alt="Freeband icon: an open arc">
 
-# Freeband
+# Freeband — Redmi Watch 3 Active (M2235W1) fork
 
-Read your Xiaomi Smart Band 10 / 10 Pro, Redmi Watch 5 Active or Xiaomi Watch S1 Active on iPhone without Mi Fitness or a Xiaomi account. Freeband talks to the band directly over Bluetooth LE, and your data stays on your phone.
+A fork of [Freeband](https://github.com/cobanov/freeband) that adds support for the **Redmi Watch 3 Active (model M2235W1)**, and builds on an older Mac (Xcode 15.4 / Intel) with no Apple Developer account.
 
-<p>
-  <img src="docs/img/today.png" width="200" alt="Today: sleep, recovery and strain scores">
-  <img src="docs/img/score-recovery.png" width="200" alt="Recovery detail with contributors">
-  <img src="docs/img/sleep.png" width="200" alt="Sleep: stages and hypnogram">
-  <img src="docs/img/band.png" width="200" alt="Band: battery, sync and quick actions">
-</p>
+Freeband reads a Xiaomi/Redmi band or watch on iPhone **directly over Bluetooth LE** — no Mi Fitness app and no Xiaomi account at runtime — and writes the data to Apple Health. Everything here is for **personal use**, not distribution.
 
-<sub>Screenshots use demo data.</sub>
+Upstream already supports the Xiaomi Smart Band 10 / 10 Pro (BLE V2), the Redmi Watch 5 Active and the Xiaomi Watch S1 Active (BLE V1). This fork makes the **Redmi Watch 3 Active** work end to end, which took solving several device‑specific quirks documented below.
 
-**Status:** early. Version 0.5 is in public beta on [TestFlight](https://testflight.apple.com/join/Qq9A6c1E) and not on the App Store yet. Website: [freeband.cobanov.dev](https://freeband.cobanov.dev) ([Türkçe](https://freeband.cobanov.dev/tr)), including [How we did it](https://freeband.cobanov.dev/story), the story of how the protocol was worked out, and [Try it yourself](https://freeband.cobanov.dev/guide).
+---
 
-## What works
+## Why this fork
 
-| Feature | State |
-|---|---|
-| Authentication and the encrypted channel (BLE V2) | verified on a Band 10 Pro |
-| Battery, live steps, heart rate and calories | verified |
-| Notifications from Freeband, find band (vibrate), clock sync | verified |
-| Listing and fetching the band's activity files | verified |
-| Redmi Watch 5 Active: authentication, battery, live stats, and fetching and parsing its daily summary, per-minute and sleep files | verified on firmware 2.2.105 |
-| Xiaomi Watch S1 Active, on the older BLE V1 channel: authentication, battery, live stats, notifications, its activity files, and sleep sessions from the watch's fell-asleep and woke-up events. The watch ignores Find, so Freeband hides it | verified on firmware 1.4.174 |
-| Find Phone: with Stay connected on (Band tab), Freeband keeps a session open in the background, and the watch's Find Phone rings the iPhone, also locked and on silent. Mi Fitness can't connect while it's on ([docs/STAY-CONNECTED.md](docs/STAY-CONNECTED.md)) | verified on a Xiaomi Watch S1 Active, firmware 1.4.174; a whole night idle not tested yet |
-| Mi Band 8, on BLE V1 | expected to work: Gadgetbridge puts it on the same channel as the Watch S1 Active. Not tested on a band yet ([#4](https://github.com/cobanov/freeband/issues/4)) |
-| Parsing them: per-minute data, daily summary, sleep and sleep stages, manual readings | implemented and tested against fixtures; not yet checked with real files from a Band 10 |
-| Sleep, Recovery and Strain scores with contributors and confidence | implemented (algorithm v1) |
-| Worth noticing: what stands out today against your own normal (resting heart rate, HRV, sleep debt, sleep timing, hard days on low recovery) | implemented and tested (v1 thresholds, not validated on real weeks yet) |
-| English and Turkish, light and dark themes | done |
-| Webhooks (sent from the phone to your own address, signed) and CSV/JSON export | done |
-| The account server (REST API, web panel, invites) | removed on 2026-11-14: nobody used it. The website stays |
-| Health monitoring settings on the band: heart rate interval, heart rate during sleep, blood oxygen, all-day stress (Band tab) | reading verified on a Band 10 Pro (firmware 3.201.026), and writing the heart rate interval; the other writes not tried yet |
-| Alarms, Do Not Disturb, weather, watch faces | not built yet |
-| Background sync (off by default under Band → Connection and data): a sync finishes after you leave the app; iOS background refresh and held-session events can start a sync when enabled ([docs/STAY-CONNECTED.md](docs/STAY-CONNECTED.md) section 4.1) | implemented; not tried on a band yet |
-| Clear the band after sync (off by default): finished minute files and past files that Freeband has stored and fully parsed are acknowledged at the next sync, and the band deletes them | implemented; not tried on a band yet |
-| A morning summary notification, the first time a background sync brings the day's scores | implemented; not tried on a band yet |
-| Pairing a band without Mi Fitness | not built yet |
+The Redmi Watch 3 Active is a BLE **V1** device (same channel family as the Watch S1 Active and Mi Band 8: service `FE95`, characteristics `0051`/`0052`/`0053`). In principle Freeband's V1 support should cover it, but out of the box it didn't work:
 
-**Band 10 Pro parsing note:** While the table says real files have not been checked,
-[`docs/ACTIVITY.md` section 11.1](docs/ACTIVITY.md#111-gerçek-band-10-pro-dosyaları-2026-10-14) records that
-12 real Band 10 Pro files, including one sleep file, were parsed successfully. That check does
-not establish measurement accuracy or verify Apple Health export.
+- it was **misidentified as a "Band 10"** (it fell through the device table),
+- Freeband **couldn't find/connect** to it, and
+- even once connected it **wouldn't hand over its activity files** (sleep, workouts).
 
-<img src="docs/img/redmi-watch-5-active.png" width="200" alt="Band: a Redmi Watch 5 Active with battery, sync and quick actions">
+Each of those is a real behavioural difference of this watch, and each needed a fix.
 
-<sub>The Band screen with a real Redmi Watch 5 Active connected.</sub>
+---
 
-## How it works
+## What this fork adds and changes
 
-1. iOS keeps the band connected, so the app picks it up again without pairing: service `FE95` with characteristics `005E` (notify) and `005F` (write). Older bands such as the Watch S1 Active offer the BLE V1 channel instead (`0051`, `0052`, `0053`), which has its own framing and encrypts each message with AES-CCM ([`docs/BLE-V1.md`](docs/BLE-V1.md)) in place of step 4; the key, the handshake and the activity files are the same.
-2. The 16-byte auth key is created by Xiaomi's server when the band is first paired in Mi Fitness. On iPhone it sits in the Mi Fitness folder in the Files app. Freeband asks you to pick that folder, reads the key on the phone and keeps it in the Keychain.
-3. Handshake:
-   - The phone and band swap nonces.
-   - HKDF-SHA256 (`"miwear-auth"`) turns the key and nonces into session keys.
-   - The band's HMAC proves the key.
-   - The phone introduces itself as `device_type = iOS`, encrypted with AES-CCM.
-4. After that, commands are protobuf messages in `a5 a5` frames with CRC16, encrypted with AES-128-CTR.
-5. History comes as activity files, each with a 7-byte file ID. Files arrive in chunks ending with a CRC32. Freeband never acknowledges them, so nothing is deleted from the band.
+### 1. Device identification
+Added a `redmiWatch3Active` case to the device `Family` (and its render mapping). Before, the watch matched nothing and defaulted to "Band 10". It is now identified as *Redmi Watch 3 Active*. (`Data/Models.swift`, `UI/Common/BandPresentation.swift`.)
 
-The full write-up, with source references:
-- [`docs/STORY.md`](docs/STORY.md): the story, step by step.
-- [`findings.md`](findings.md): protocol findings.
-- [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md): command map.
-- [`docs/ACTIVITY.md`](docs/ACTIVITY.md): activity file formats.
-- [`docs/PLAN.md`](docs/PLAN.md): product plan and score formulas.
-- [`docs/BLE-V1.md`](docs/BLE-V1.md): the older BLE V1 channel, and what the Watch S1 Active showed.
-- [`docs/STAY-CONNECTED.md`](docs/STAY-CONNECTED.md): Stay connected (the held session) and Find Phone.
+### 2. Manual key entry
+Freeband needs the band's **auth key** (a 32‑hex token Xiaomi's server creates at first pairing). On Android it can be read from a log, but **on iOS the key lives inside Mi Fitness's app container** at:
 
-Most protocol notes are in Turkish; `docs/BLE-V1.md`, `docs/STAY-CONNECTED.md`, and `docs/BACKGROUND-SYNC.md` are in English.
-
-## Apple Health
-
-Apple Health export is optional under Band → Freeband settings → Integrations → Apple Health.
-When enabled, Freeband writes eligible steps, heart rate and sleep stages from the phone's stored
-band history after syncing, including during permitted background runs. It requests no Health read access. Incomplete files and days
-with ambiguous timestamps are withheld. Corrections can update or remove Freeband's own Health
-entries. Use one exporting iPhone per band; reinstalling or switching phones can create duplicates.
-Turning export off, removing a band, or deleting local data does not delete
-Health entries. Health-side deletions cannot be detected. Deleting local data also prevents older
-history from being automatically exported again on that phone.
-
-The export also supports the band's daily resting-heart-rate estimate and individually timed
-blood-oxygen readings. A daily step summary is exported as one cumulative interval when detailed
-steps are incomplete; it is replaced by minute records only when a complete day is available.
-Daily oxygen averages lack an exact measurement time and are not exported. RMSSD is not written
-as SDNN, and Freeband's recovery, sleep and strain scores are not mapped to unrelated Health types.
-If historical sleep is missing, Diagnostics shows which file lists arrived and which file kinds
-the band reported. An empty list does not establish why the files are absent; another app may
-have acknowledged files previously, but Freeband cannot determine that from an empty list.
-
-## Repository
-
-| Path | What |
-|---|---|
-| `ios/` | the SwiftUI app (iOS 17+). Generate the project with [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`cd ios && xcodegen generate`). |
-| `ios/tests/` | standalone test harnesses: protocol vectors, key reader, activity parsers, analytics, ingest |
-| `hub/` | the website, freeband.cobanov.dev (a Cloudflare Worker with Hono; vitest) |
-| `design/`, `scripts/` | design tokens shared by the app and the website, plus their generator |
-| `docs/` | findings, plan, design spec, story |
-
-Running the tests:
-
-```sh
-# activity parsers (Swift) and the Python reference
-cd ios/tests/activity/swift && swiftc ../../../Freeband/Band/ActivityFiles.swift main.swift -o /tmp/act && /tmp/act
-cd ios/tests/activity && python3 activity_ref.py --selftest
-
-# analytics
-cd ios/tests/analytics && swiftc ../../Freeband/Analytics/*.swift main.swift -o /tmp/an && /tmp/an
-
-# website
-cd hub && npm install && npx tsc --noEmit && npx vitest run
+```
+On My iPhone → Mi Fitness → VirtualDevice_registerList/manifest.sqlite
 ```
 
-For the Apple Health mapping and migration tests, run these from the repository root on macOS
-with Xcode:
+It sits in an `NSKeyedArchiver` bplist inside the `inline_data` blob of the `registerList_*` row (fields `encryptKey` / `token`, plus the MAC). That container is **read‑only** — you can't copy the file out, and the folder picker often won't select it. So this fork adds a **"paste the key by hand"** field in onboarding (key + optional MAC). (`UI/Onboarding/OnboardingView.swift`.)
 
-```sh
-(cd ios/tests/health-export && swiftc ../../Freeband/Analytics/*.swift ../../Freeband/Integrations/HealthExportPlan.swift ../../Freeband/Integrations/HealthExportMapping.swift main.swift -o /tmp/health-export && /tmp/health-export)
-sh ios/tests/health-export/migration/test.sh
-```
+### 3. Connecting — the hard part
+Once the watch is bonded it advertises a **bare BLE packet with a rotating (privacy) address**: no name, no service UUID, and no MAC in the advertisement. So it can't be matched by advertised name, by MAC‑in‑beacon, or by an advertised `FE95` service.
 
-## Try it yourself
+Fix — **connect‑and‑probe** (`Band/BandLink.swift`): when nothing identifies a device by its advertisement, Freeband connects to the nameless candidates **strongest signal first** and keeps the one that, once connected, exposes the `FE95` GATT service. The winning peripheral's identifier is remembered for next time.
 
-Freeband isn't on the App Store yet, so for now you build it from source. You need an iPhone with iOS 17 or later, a Band 10, 10 Pro, Redmi Watch 5 Active or Xiaomi Watch S1 Active (a Mi Band 8 should work too, untested), and a Mac with Xcode 27 and a free Apple ID. The same guide with more detail is at [freeband.cobanov.dev/guide](https://freeband.cobanov.dev/guide).
+> Tip: for a clean first connection, put the watch into pairing/advertising mode — on the watch, **Settings → System → Connect new device** — then open Freeband and Connect. A watch left bonded (or recently paired to a PC) may not advertise connectably.
 
-1. **Pair the band with Mi Fitness once**, if it isn't already, and let it sync. This is the only time you need Mi Fitness: Xiaomi's server creates the band's key during pairing.
-2. **Check the key folder.** In the Files app, On My iPhone should show a `Mi Fitness` folder.
-3. **Get the code:**
+### 4. Activity file sync — ACK to advance
+This watch serves only **one activity file per connection**, and re‑requesting the file list within ~90 s returns an **empty list** (a cooldown). That defeats the usual "reconnect and ask again" approach.
+
+What actually unblocks it is doing what Gadgetbridge does: **acknowledge (ACK) each file right after it's stored**, which makes the watch delete it and hand over the next one **on the same connection**. With that, a whole day's files (summary, per‑minute, sleep, workouts) come down in a single sync.
+
+This is exposed behind the existing **Settings → Data → "Clear band after sync"** toggle (`Band/BandLink.swift`, `UI/Settings/SettingsView.swift`).
+
+> Trade‑off: ACK **deletes** the file from the watch, so Mi Fitness won't get those files afterwards. The raw file is stored by Freeband before the ACK, so a parse failure doesn't lose data. Leave the toggle off if you still rely on Mi Fitness.
+
+### 5. Find (vibrate) hidden
+The watch acknowledges the Find command but doesn't vibrate (same as the Watch S1 Active), so Find is hidden for it (`supportsFind`).
+
+### 6. Workouts → Apple Health
+Workout summaries are parsed and exported as `HKWorkout` (activity type, **active** duration, active energy):
+
+- **Active energy** is written as a sample associated with the workout, so the Move/Exercise rings are credited (upstream wrote no active energy at all).
+- **Heart rate is written the "Apple Watch way"**: the workout **owns** its heart rate within its time window (HR samples associated with the workout), and the **day export excludes that window**. So the HR appears exactly **once** — visible both in the day's Health graph and inside the workout in Apple Fitness, with no duplicates. (`Integrations/HealthKitWriter.swift`, `Integrations/HealthExportService.swift`.)
+- Sport → `HKWorkoutActivityType` mapping (elliptical, running, treadmill→running, walking, cycling, swimming, rowing, jump rope, HIIT, else `.other`).
+
+Notes: for an **elliptical**, Apple Fitness shows HR + calories but not step count (that's how Apple models it); steps/distance are shown for walking/running. The workout's `HKWorkoutActivityType` drives the type icon — you can't supply a custom image via HealthKit.
+
+---
+
+## Device notes (Redmi Watch 3 Active, M2235W1, firmware 2.7.92)
+
+- **Bluetooth:** answers over **BLE LE** (not only Classic), which is why iOS can talk to it at all.
+- **Channel:** BLE **V1** — `FE95` service, `0051` command‑read, `0052` command‑write, `0053` activity; same auth handshake as the Watch S1 Active (244‑byte writes).
+- **Advertising:** bare packets with a rotating privacy address once bonded (no name/UUID/MAC in the advert) → connect‑and‑probe.
+- **Activity files:** 7‑byte file IDs; daily data arrives as paired *summary*/*details* files, often **out of order**, and the watch answers **one file per connection**, with a ~90 s list cooldown → ACK‑to‑advance.
+
+---
+
+## Building on Xcode 15.4 / Intel Mac (macOS Sonoma)
+
+Upstream builds with current tooling. This fork is also set up to build on an **Intel Mac that can't run Xcode 16**:
+
+1. **Xcode 15.4** (iOS 17.5 SDK). The sources are patched to compile under **Swift 5.10 / the iOS 17 SDK**: SwiftUI views that call `@MainActor` helpers are annotated `@MainActor` (the iOS 18 SDK does this implicitly), plus a couple of "expression too complex to type‑check" and `cos`/`+` ambiguity fixes.
+2. **XcodeGen:** the current XcodeGen needs Swift 6, so use the **prebuilt `xcodegen` 2.43.0** binary — it writes a project in a format Xcode 15.4 can open. `ios/project.yml` also sets `options.xcodeVersion: "15.3"`.
    ```sh
-   git clone https://github.com/cobanov/freeband
-   cd freeband/ios
-   brew install xcodegen
+   curl -L -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.43.0/xcodegen.zip
+   unzip xcodegen.zip && sudo ./xcodegen/install.sh
    ```
-4. **Sign it as yourself.** In `ios/project.yml`, set `DEVELOPMENT_TEAM` to your team ID and `PRODUCT_BUNDLE_IDENTIFIER` to an identifier of your own. With a free Apple ID the app runs for 7 days, then you build it again.
-
-   **Apple Health note:** This version needs a development provisioning profile that supports the
-   HealthKit entitlement. Check its availability for your Apple Developer team in Xcode.
-5. **Generate the project and install it:**
+3. Point the toolchain at full Xcode and build the **unsigned** IPA:
    ```sh
-   xcodegen generate
-   open Freeband.xcodeproj
+   sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+   cd ios && sh tools/build-ipa.sh      # → ios/build/Freeband.ipa
    ```
-   - Turn on Developer Mode on the iPhone.
-   - Pick the iPhone as the run destination and press Run.
-   - Trust your developer certificate under Settings → General → VPN & Device Management.
+   `build-ipa.sh` builds Release with `CODE_SIGNING_ALLOWED=NO`, so **no Apple Developer account** is needed. Sideload the IPA with SideStore / AltStore.
 
-   With SideStore or AltStore on the iPhone, you can skip steps 4 and 5: `sh tools/build-ipa.sh` (from `ios/`) writes an unsigned `build/Freeband.ipa`, which they sign with your Apple ID when you install it. AirDropped to the iPhone, the file lands in Files › Downloads.
-6. **Read the key.** In Freeband, tap Get started, then Choose folder, then go to Browse → On My iPhone → Mi Fitness → Open.
-7. **Connect.** Close Mi Fitness from the app switcher, keep the band close and tap Connect.
-8. **Keep Mi Fitness out of the way.** Turn off its Background App Refresh or offload it (see below).
+---
 
-## Using it with your band
+## Using it with a Redmi Watch 3 Active
 
-- **Never unpair the band in Mi Fitness and never factory-reset it.** Either one changes the key, and you would need Mi Fitness again to get the new one.
-- Pairing a brand-new band without Mi Fitness isn't possible yet: the key comes from Xiaomi's server.
-- Mi Fitness and Freeband can't hold the band's channel at the same time. Close Mi Fitness while Freeband syncs.
-- Mi Fitness acknowledges activity files, and the band then deletes them. To keep your history for Freeband, turn off Mi Fitness's background refresh or offload the app. Offloading keeps its folder, and the key with it.
+1. **Get the key** from Mi Fitness (`VirtualDevice_registerList/manifest.sqlite`, the `encryptKey`/`token` of the `registerList_*` entry). Keep it private — it's your device secret. **Don't reset the watch or remove it from the Mi Fitness account**, or the key changes.
+2. **Sideload** the IPA; open Freeband and grant **Bluetooth** and **Apple Health** (including **Workouts** and **Active Energy**).
+3. In onboarding, use **"paste the key by hand"** — enter the key (and the watch MAC, e.g. `8C:CE:FD:F1:66:5C`, which helps matching).
+4. On the watch: **Settings → System → Connect new device**, then Freeband → **Connect**.
+5. **Settings → Data → enable "Clear band after sync"** so every file syncs.
+6. Sync. Workouts (with HR), sleep, steps, heart rate and SpO₂ flow into Apple Health.
+
+---
 
 ## Credits
 
-Freeband was built from the protocol knowledge in these projects:
-- [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge)
-- [AstroBox](https://github.com/AstralSightStudios)
-- [xiaomi-band-ios-export](https://github.com/artyomxx/xiaomi-band-ios-export)
-- [blueband-map](https://github.com/LordierClaw/blueband-map)
-- [band9-rust-ios](https://github.com/ireescc277-dotcom/band9-rust-ios)
+Based on **[Freeband](https://github.com/cobanov/freeband)** by cobanov (and the [rfivesix fork](https://github.com/rfivesix/freeband) that added Apple Health writing), and on the Xiaomi/Huami protocol reverse‑engineering in **[Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge)**. The protocol write‑ups live in [`docs/`](docs/) (`ACTIVITY.md`, `BLE-V1.md`, …). Upstream story: [freeband.cobanov.dev/story](https://freeband.cobanov.dev/story).
 
-The Swift code was written from our own documentation of the protocol, not translated from these projects.
-
-## License
-
-- **Code:** MIT, see [LICENSE](LICENSE).
-- **Fixtures:** the `ios/tests/activity/fixtures/gb_*.json` test vectors come from Gadgetbridge's tests and stay under AGPL-3.0-or-later ([details](ios/tests/activity/fixtures/README.md)).
-- **Font:** Open Sauce Sans is under the SIL Open Font License.
-
-Freeband is an independent project and is not affiliated with Xiaomi. Xiaomi, Mi Band and Mi Fitness are trademarks of Xiaomi Inc.
+This fork's changes are personal‑use additions for the Redmi Watch 3 Active.

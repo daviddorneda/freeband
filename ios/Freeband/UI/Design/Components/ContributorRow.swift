@@ -65,7 +65,7 @@ struct ContributorRow: View {
                 if let baseline {
                     let x = min(max(size.width * baseline, 1), size.width - 1)
                     // Surface gap on both sides so the tick reads over the fill.
-                    context.fill(Path(CGRect(x: x - 1 - FBStroke.gap, y: 0, width: 2 + FBStroke.gap * 2, height: size.height)),
+                    context.fill(Path(CGRect(x: x - 1 - FBStroke.gap, y: 0, width: CGFloat(2) + FBStroke.gap * 2, height: size.height)),
                                  with: .color(.surface))
                     context.fill(Path(CGRect(x: x - 1, y: 0, width: 2, height: size.height)), with: .color(.textSecondary))
                 }

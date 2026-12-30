@@ -296,7 +296,7 @@ struct AboutBandView: View {
     }
 
     private func facts(_ band: Band) -> [(String, String)] {
-        [
+        let rows: [(String, String)?] = [
             (String(localized: "Model"), band.shortName),
             band.macSuffix.map { (String(localized: "ID"), $0) },
             (String(localized: "Key"), Vault.bandKey(band.id).map { BandKey(hex: $0).masked } ?? String(localized: "None")),
@@ -305,7 +305,8 @@ struct AboutBandView: View {
             band.lastBattery.map { (String(localized: "Battery"), FBFormat.percent(Double($0) / 100)) },
             (String(localized: "Last sync"), band.lastSyncAt.map { $0.formatted(date: .abbreviated, time: .shortened) }
                 ?? String(localized: "Not synced yet")),
-        ].compactMap { $0 }
+        ]
+        return rows.compactMap { $0 }
     }
 }
 

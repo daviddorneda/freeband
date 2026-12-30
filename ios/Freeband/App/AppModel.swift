@@ -625,7 +625,7 @@ final class AppModel: ObservableObject {
         ]
         for name in names {
             dayObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refreshDay() }
+                Task { @MainActor [weak self] in self?.refreshDay() }
             })
         }
     }

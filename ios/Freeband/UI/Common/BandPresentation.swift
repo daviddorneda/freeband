@@ -46,6 +46,7 @@ enum BandPresentation {
         case .band10: .band10
         case .band10Pro: .band10Pro
         case .band8: .band8
+        case .redmiWatch3Active: .redmiWatch5Active
         case .redmiWatch5Active: .redmiWatch5Active
         case .watchS1Active: .watchS1Active
         }

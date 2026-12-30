@@ -121,6 +121,8 @@ struct KeyImportStep: View {
     @State private var found: [BandKey] = []
     @State private var chosen: Set<String> = []
     @State private var error: String?
+    @State private var manualKey = ""
+    @State private var manualMac = ""
 
     var body: some View {
         ScrollView {
@@ -138,6 +140,7 @@ struct KeyImportStep: View {
                         instruction(2, String(localized: "Browse › On My iPhone › Mi Fitness."))
                         instruction(3, String(localized: "Tap Open."))
                     }
+                    manualEntry
                 } else {
                     Text(BandKey.groupedByBand(found).count == 1 ? String(localized: "Found this band:")
                                                                  : String(localized: "Found these bands. Choose the ones to add:"))
@@ -195,6 +198,35 @@ struct KeyImportStep: View {
                 found = []
                 self.error = error.localizedDescription
             }
+        }
+    }
+
+    @ViewBuilder private var manualEntry: some View {
+        VStack(alignment: .leading, spacing: FBSpace.xs) {
+            Text("Or paste the key by hand")
+                .textStyle(.body)
+                .foregroundStyle(.textSecondary)
+            TextField(String(localized: "Key (32 hex characters)"), text: $manualKey)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .font(.system(.body, design: .monospaced))
+            TextField(String(localized: "MAC (optional, e.g. 8C:CE:FD:F1:66:5C)"), text: $manualMac)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.characters)
+            Button(String(localized: "Use this key")) {
+                let hex = manualKey.filter(\.isHexDigit).lowercased()
+                guard hex.count == 32 else {
+                    error = String(localized: "The key must be 32 hex characters.")
+                    return
+                }
+                let mac = manualMac.trimmingCharacters(in: .whitespaces)
+                let key = BandKey(name: "Redmi Watch 3 Active", mac: mac.isEmpty ? nil : mac, hex: hex)
+                done(model.add(keys: [key]))
+            }
+            .buttonStyle(.fbTertiary)
+            .disabled(manualKey.filter(\.isHexDigit).count != 32)
         }
     }
 

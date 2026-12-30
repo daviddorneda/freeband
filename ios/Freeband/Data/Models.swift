@@ -44,13 +44,14 @@ final class Band {
 
     /// What the band is, for its name and drawing.
     enum Family: Sendable, CaseIterable {
-        case band10, band10Pro, band8, redmiWatch5Active, watchS1Active
+        case band10, band10Pro, band8, redmiWatch3Active, redmiWatch5Active, watchS1Active
 
         var shortName: String {
             switch self {
             case .band10: "Band 10"
             case .band10Pro: "Band 10 Pro"
             case .band8: "Band 8"
+            case .redmiWatch3Active: "Redmi Watch 3 Active"
             case .redmiWatch5Active: "Redmi Watch 5 Active"
             case .watchS1Active: "Watch S1 Active"
             }
@@ -58,7 +59,7 @@ final class Band {
 
         /// Whether the band vibrates on Find (Command{2, 18}). A Watch S1 Active accepts the
         /// command and does nothing (firmware 1.4.174); Gadgetbridge marks Find unsupported on it.
-        var supportsFind: Bool { self != .watchS1Active }
+        var supportsFind: Bool { self != .watchS1Active && self != .redmiWatch3Active }
     }
 
     var supportsFind: Bool { Self.family(name: name, model: model).supportsFind }
@@ -69,6 +70,7 @@ final class Band {
     /// its model code.
     static func family(name: String, model: String? = nil) -> Family {
         let compact = name.lowercased().filter { !$0.isWhitespace }
+        if compact.contains("redmiwatch3active") { return .redmiWatch3Active }
         if compact.contains("redmiwatch5active") { return .redmiWatch5Active }
         if compact.contains("watchs1active") { return .watchS1Active }
         if name.range(of: "band ?8(?![0-9])", options: [.regularExpression, .caseInsensitive]) != nil,

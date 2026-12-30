@@ -66,6 +66,7 @@ struct TrendsView: View {
 }
 
 /// The period in review and the charts behind it, above the single-metric cards.
+@MainActor
 private struct AnalysisSection: View {
     let history: HealthHistory
     let today: DayKey

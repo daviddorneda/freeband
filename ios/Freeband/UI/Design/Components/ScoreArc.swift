@@ -26,7 +26,7 @@ struct ArcShape: InsettableShape {
     static func point(at fraction: Double, in rect: CGRect, inset: CGFloat = 0) -> CGPoint {
         let radius = min(rect.width, rect.height) / 2 - inset
         let angle = (startAngle.degrees + sweep * fraction) * .pi / 180
-        return CGPoint(x: rect.midX + radius * cos(angle), y: rect.midY + radius * sin(angle))
+        return CGPoint(x: rect.midX + radius * CGFloat(cos(angle)), y: rect.midY + radius * CGFloat(sin(angle)))
     }
 }
 

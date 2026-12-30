@@ -247,6 +247,10 @@ final class BandLink: NSObject, ObservableObject {
     /// Held-session failures since it was last open, for the retry delay.
     private var holdFailures = 0
     private var peripheral: CBPeripheral?
+    private var diagLogged: Set<UUID> = []
+    private var probing = false
+    private var candidates: [(peripheral: CBPeripheral, rssi: Int)] = []
+    private var probeIndex = 0
     private var rx: CBCharacteristic?
     private var tx: CBCharacteristic?
     private var buffer: [UInt8] = []
@@ -492,9 +496,15 @@ final class BandLink: NSObject, ObservableObject {
         guard run == thisRun, active else { return }
         stage = .searching
         let connected = central.retrieveConnectedPeripherals(withServices: [Self.fe95])
+        note("iOS-connected FE95: " + connected.map { $0.name ?? "?" }.joined(separator: ", "))
         if let match = connected.first(where: { nameMatches($0.name) }) {
             note("connected in iOS: \(match.name ?? "?")")
             connect(match)
+            return
+        }
+        if purpose != .hold, connected.count == 1, let only = connected.first {
+            note("one FE95 peripheral connected, trying it")
+            connect(only)
             return
         }
         if purpose == .hold, let known = knownPeripheral() {
@@ -505,11 +515,48 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
         note("not connected in iOS, scanning for adverts")
+        diagLogged.removeAll()
+        candidates.removeAll()
+        probeIndex = 0
+        probing = false
         central.scanForPeripherals(withServices: nil, options: nil)
-        after(12, thisRun) { [weak self] in
+        after(6, thisRun) { [weak self] in
             guard let self, self.stage == .searching else { return }
             self.central.stopScan()
-            self.fail(.notFound)
+            self.startProbe(thisRun)
+        }
+    }
+
+    /// No advert identified the band (a bonded watch advertises bare, with a privacy address):
+    /// connect to the nameless candidates strongest-signal first and keep the one that exposes FE95.
+    private func startProbe(_ thisRun: Int) {
+        guard run == thisRun, active, stage == .searching else { return }
+        candidates.sort { $0.rssi > $1.rssi }
+        if candidates.count > 6 { candidates = Array(candidates.prefix(6)) }
+        guard !candidates.isEmpty else { note("no candidates to probe"); fail(.notFound); return }
+        probing = true
+        probeIndex = 0
+        note("probing \(candidates.count) nameless candidate(s) for FE95")
+        probeNext(thisRun)
+    }
+
+    private func probeNext(_ thisRun: Int) {
+        guard run == thisRun, active, probing else { return }
+        guard probeIndex < candidates.count else {
+            note("no candidate exposed FE95")
+            probing = false
+            fail(.notFound)
+            return
+        }
+        let p = candidates[probeIndex].peripheral
+        note("probe \(probeIndex + 1)/\(candidates.count) (\(candidates[probeIndex].rssi) dBm)")
+        connect(p)
+        after(7, thisRun) { [weak self] in
+            guard let self, self.probing, self.peripheral === p, !self.authed else { return }
+            self.note("probe timed out, next")
+            self.central.cancelPeripheralConnection(p)
+            self.probeIndex += 1
+            self.probeNext(thisRun)
         }
     }
 
@@ -525,12 +572,31 @@ final class BandLink: NSObject, ObservableObject {
         return b[5...10].reversed().map { String(format: "%02X", $0) }.joined()
     }
 
+    /// True if `data` contains the six MAC bytes (from a 12-hex string) forward or reversed.
+    static func containsMAC(_ data: Data, _ macHex: String) -> Bool {
+        guard macHex.count == 12 else { return false }
+        var bytes: [UInt8] = []
+        var i = macHex.startIndex
+        while i < macHex.endIndex {
+            let j = macHex.index(i, offsetBy: 2)
+            guard let b = UInt8(macHex[i..<j], radix: 16) else { return false }
+            bytes.append(b); i = j
+        }
+        let hay = [UInt8](data)
+        func has(_ needle: [UInt8]) -> Bool {
+            guard needle.count > 0, needle.count <= hay.count else { return false }
+            for start in 0...(hay.count - needle.count) where Array(hay[start..<start + needle.count]) == needle { return true }
+            return false
+        }
+        return has(bytes) || has(Array(bytes.reversed()))
+    }
+
     private func connect(_ p: CBPeripheral) {
         central.stopScan()
         peripheral = p
         p.delegate = self
         stage = .connecting
-        if let id = target?.id {
+        if let id = target?.id, !probing {
             UserDefaults.standard.set(p.identifier.uuidString, forKey: "peripheral.\(id.uuidString)")
         }
         central.connect(p, options: nil)
@@ -625,7 +691,20 @@ final class BandLink: NSObject, ObservableObject {
         sendCommand(MiAuth.realtimeCommand(start: true), encrypted: true)
         realtimeOn = true
         if resuming {
-            fetchNextFile()
+            // This watch (Redmi Watch 3 Active) serves a file only right after the activity-list
+            // command, so on a reconnection re-list instead of requesting the queued file directly.
+            // The list excludes files already stored, so the queue shrinks by one each cycle.
+            fileStage = .listingToday
+            note("→ today's file list (resumed)")
+            sendCommand(MiAuth.activityListCommand(today: true), encrypted: true)
+            let listRun = run
+            after(10, listRun) { [weak self] in
+                guard let self, self.fileStage == .listingToday || self.fileStage == .listingPast else { return }
+                self.note("no file list, continuing without files")
+                self.fileListMissing = true
+                self.fileStage = .done
+                self.finishSyncIfDone()
+            }
             return  // the first connection's time limit still runs
         }
         if purpose == .sync {
@@ -864,6 +943,10 @@ final class BandLink: NSObject, ObservableObject {
             fileQueue.removeAll { $0 == got }
             if receivedFiles.insert(got).inserted, let id = target?.id {
                 onActivityFile?(id, got, data)
+            }
+            if UserDefaults.standard.bool(forKey: "clearBandAfterSync") {
+                note("→ ack \(got.hex) to clear it from the band")
+                sendCommand(MiAuth.activityAckCommand(got.data), encrypted: true)
             }
             if got == file || queued { advanceFileProgress() }
             if got == file {
@@ -1256,12 +1339,36 @@ extension BandLink: CBCentralManagerDelegate {
         guard stage == .searching, let target else { return }
         let serviceData = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data]
         let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? peripheral.name
+        let advUUIDs = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+        let wantedMac = target.mac?.uppercased().filter(\.isHexDigit)
+
         var match = nameMatches(advertisedName)
-        if !match, let beacon = serviceData?[Self.fe95], let mac = Self.beaconMAC(beacon),
-           let wanted = target.mac?.uppercased().filter(\.isHexDigit) {
+        if !match, let beacon = serviceData?[Self.fe95], let mac = Self.beaconMAC(beacon), let wanted = wantedMac {
             match = mac == wanted
         }
+        if !match, let wanted = wantedMac {
+            var blobs: [Data] = []
+            if let mfg { blobs.append(mfg) }
+            if let serviceData { blobs.append(contentsOf: serviceData.values) }
+            if blobs.contains(where: { Self.containsMAC($0, wanted) }) { match = true }
+        }
+        let hasFE95 = advUUIDs.contains(Self.fe95) || serviceData?[Self.fe95] != nil
+        if !diagLogged.contains(peripheral.identifier) {
+            diagLogged.insert(peripheral.identifier)
+            let sd = (serviceData ?? [:]).map { $0.key.uuidString + ":" + $0.value.prefix(16).map { String(format: "%02X", $0) }.joined() }.joined(separator: " ")
+            let mfgHex = mfg?.prefix(16).map { String(format: "%02X", $0) }.joined() ?? "-"
+            note("saw \"" + (advertisedName ?? "?") + "\" rssi=\(RSSI)"
+                 + " svc=" + advUUIDs.map { $0.uuidString }.joined(separator: ",")
+                 + " sd=[" + sd + "] mfg=" + mfgHex)
+        }
+        if !match, hasFE95 { match = true }
+        if !match, advertisedName == nil, advUUIDs.isEmpty, (serviceData?.isEmpty ?? true), mfg == nil,
+           !candidates.contains(where: { $0.peripheral.identifier == peripheral.identifier }) {
+            candidates.append((peripheral: peripheral, rssi: RSSI.intValue))
+        }
         guard match else { return }
+        probing = false
         note("found advertising (\(RSSI) dBm)")
         connect(peripheral)
     }
@@ -1282,11 +1389,13 @@ extension BandLink: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard active, peripheral == self.peripheral else { return }
+        if probing { probeIndex += 1; probeNext(run); return }
         fail(.connectFailed)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard active, peripheral == self.peripheral else { return }
+        if probing { probeIndex += 1; probeNext(run); return }
         fail(.disconnected)
     }
 }
@@ -1295,8 +1404,22 @@ extension BandLink: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard active else { return }
         guard let service = peripheral.services?.first(where: { $0.uuid == Self.fe95 }) else {
+            if probing {
+                note("candidate has no FE95, next")
+                central.cancelPeripheralConnection(peripheral)
+                probeIndex += 1
+                probeNext(run)
+                return
+            }
             fail(.channelUnavailable)
             return
+        }
+        if probing {
+            probing = false
+            note("probe hit: FE95 present")
+            if let id = target?.id {
+                UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "peripheral.\(id.uuidString)")
+            }
         }
         // Every characteristic, not only 005E/005F, so the log shows which channel a band offers.
         peripheral.discoverCharacteristics(nil, for: service)

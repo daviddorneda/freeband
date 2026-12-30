@@ -29,6 +29,7 @@ struct SleepView: View {
 
 /// A night: duration, bed and wake, the score, stages, heart rate, blood oxygen, HRV, naps and
 /// where the numbers came from.
+@MainActor
 struct SleepNightScreen: View {
     let band: Band
     let history: HealthHistory
@@ -186,12 +187,13 @@ struct SleepNightScreen: View {
 
     @ViewBuilder private func details(day: DayKey, night: SleepRecord, result: DayScoreResult?) -> some View {
         let metrics = result?.sleep.metrics
-        let rows: [(String, String)] = [
+        let candidates: [(String, String)?] = [
             result?.hrv.map { (String(localized: "Heart rate variability"), String(localized: "≈ \(FBFormat.number($0.rmssd)) ms")) },
             (metrics?.wakeCount ?? night.wakeCount).map { (String(localized: "Wakings"), FBFormat.number($0)) },
             metrics?.wasoMinutes.map { (String(localized: "Awake after falling asleep"), FBFormat.duration(minutes: $0)) },
             metrics?.hrLowest5Min.map { (String(localized: "Lowest heart rate"), FBFormat.bpm($0)) },
-        ].compactMap { $0 }
+        ]
+        let rows = candidates.compactMap { $0 }
         if !rows.isEmpty {
             ListCard {
                 ForEach(Array(rows.enumerated()), id: \.offset) { i, row in

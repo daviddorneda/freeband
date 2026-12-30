@@ -1,5 +1,6 @@
 name: Freeband
 options:
+  xcodeVersion: "15.3"
   bundleIdPrefix: dev.cobanov
   developmentLanguage: en
   deploymentTarget:
