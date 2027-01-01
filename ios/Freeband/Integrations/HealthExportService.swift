@@ -256,10 +256,19 @@ final class HealthExportService: ObservableObject {
 
         var parsed: [String: ActivityParseResult] = [:]
         for blob in blobs {
+            // Manual spot readings (subtype 6) are optional extras: one that will not parse must not
+            // block the whole band's export (steps, heart rate, sleep, SpO2). Skip it; every other
+            // file still requires a clean parse.
             guard blob.parsedAt != nil, blob.parserVersion == ActivityIngest.parserVersion,
-                  blob.parseStatus == ParseStatus.parsed.rawValue else { return nil }
+                  blob.parseStatus == ParseStatus.parsed.rawValue else {
+                if blob.subtype == 6 { continue }
+                return nil
+            }
             let p = ActivityParser.parse(blob.data)
-            guard p.fileID?.hex == blob.fileID, IngestMapper.status(of: p) == .parsed else { return nil }
+            guard p.fileID?.hex == blob.fileID, IngestMapper.status(of: p) == .parsed else {
+                if blob.subtype == 6 { continue }
+                return nil
+            }
             parsed[blob.fileID] = p
         }
         var result: [HealthExportSample] = []
