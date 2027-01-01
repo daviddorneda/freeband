@@ -17,6 +17,7 @@ final class HealthExportService: ObservableObject {
     private var task: Task<Void, Never>?
     private var reschedule = false
     private var paused = false
+    private var lastGap: String?
 
     init(context: ModelContext, demo: Bool, writer: any HealthKitWriting = HealthKitWriter()) {
         self.context = context; self.demo = demo; self.writer = writer
@@ -98,6 +99,7 @@ final class HealthExportService: ObservableObject {
             var deletedCount = 0
             var failedKinds = Set<HealthExportKind>()
             var writtenByKind: [HealthExportKind: Int] = [:]
+            var gapReasons = Set<String>()
             for band in bands {
                 guard current == generation, enabled, available, !Task.isCancelled else { return }
                 let siblings = bands.filter { $0.id != band.id && $0.macSuffix != nil && $0.macSuffix == band.macSuffix }
@@ -108,7 +110,7 @@ final class HealthExportService: ObservableObject {
                 let entries = rows.compactMap(\.entry)
                 guard entries.count == rows.count else { throw ExportError.invalidLedger }
                 let complete = try snapshot(band: band, namespace: namespace)
-                if complete == nil { withheld = true; incompleteSource = true }
+                if complete == nil { withheld = true; incompleteSource = true; if let g = lastGap { gapReasons.insert(g) } }
                 let samples = try complete ?? fallback(band: band, namespace: namespace, entries: entries)
                 let cutoff = try settings().suppressBefore ?? .distantPast
                 let eligible = samples.filter { $0.start >= cutoff }
@@ -220,7 +222,8 @@ final class HealthExportService: ObservableObject {
             else if identityConflict { status = String(localized: "Apple Health sync incomplete: \(savedCount) records written, \(deletedCount) removed. Bands with matching identifiers need attention.") }
             else if incompleteSource {
                 let problems = sourceProblems.sorted().joined(separator: ", ")
-                status = String(localized: "Partial Apple Health sync: \(savedCount) records written. Check \(problems) in Diagnostics.")
+                let why = gapReasons.isEmpty ? "" : " [why: \(gapReasons.sorted().joined(separator: ", "))]"
+                status = String(localized: "Partial Apple Health sync: \(savedCount) records written. Check \(problems) in Diagnostics.") + why
             }
             else if !missingPermissions.isEmpty { status = String(localized: "Partial Apple Health sync: \(savedCount) records written. Some write permissions are missing.") }
             else if withheld { status = String(localized: "Partial Apple Health sync: \(savedCount) records written. Some data needs attention.") }
@@ -249,7 +252,9 @@ final class HealthExportService: ObservableObject {
 
     /// Refuse the whole band if a relevant source is incomplete or if merged minute offsets
     /// and original absolute record times cannot be proven consistent.
+    private func gap(_ reason: String) -> [HealthExportSample]? { lastGap = reason; return nil }
     private func snapshot(band: Band, namespace: UUID) throws -> [HealthExportSample]? {
+        lastGap = nil
         let id = band.id
         let blobs = try context.fetch(FetchDescriptor<ActivityBlob>()).filter { $0.bandID == id && $0.type == 0 &&
             (($0.subtype == 0 && ($0.detailType == 0 || $0.detailType == 1)) || $0.subtype == 3 || $0.subtype == 6 || $0.subtype == 8) }
@@ -262,12 +267,12 @@ final class HealthExportService: ObservableObject {
             guard blob.parsedAt != nil, blob.parserVersion == ActivityIngest.parserVersion,
                   blob.parseStatus == ParseStatus.parsed.rawValue else {
                 if blob.subtype == 6 { continue }
-                return nil
+                return gap("parse-src")
             }
             let p = ActivityParser.parse(blob.data)
             guard p.fileID?.hex == blob.fileID, IngestMapper.status(of: p) == .parsed else {
                 if blob.subtype == 6 { continue }
-                return nil
+                return gap("parse-fileid")
             }
             parsed[blob.fileID] = p
         }
@@ -277,17 +282,17 @@ final class HealthExportService: ObservableObject {
             for part in IngestMapper.map(p, fileHex: hex).minuteParts { partsByDay[part.day, default: []].append(part) }
         }
         let days = try context.fetch(FetchDescriptor<MinuteDay>()).filter { $0.bandID == id }
-        guard Set(days.map(\.dayKey)) == Set(partsByDay.keys), Set(days.map(\.dayKey)).count == days.count else { return nil }
+        guard Set(days.map(\.dayKey)) == Set(partsByDay.keys), Set(days.map(\.dayKey)).count == days.count else { return gap("days!=details") }
         for day in days {
             guard let parts = partsByDay[day.dayKey], let rebuilt = IngestMapper.mergeMinuteParts(parts),
-                  rebuilt.series == day.series, Set(rebuilt.sourceFileIDs) == Set(day.sourceFileIDs) else { return nil }
-            guard !day.sourceFileIDs.isEmpty else { return nil }
+                  rebuilt.series == day.series, Set(rebuilt.sourceFileIDs) == Set(day.sourceFileIDs) else { return gap("minute-rebuild") }
+            guard !day.sourceFileIDs.isEmpty else { return gap("minute-nosrc") }
             for hex in day.sourceFileIDs {
                 guard let p = parsed[hex], let file = p.fileID, file.utcOffsetMinutes == day.tzOffsetMinutes,
-                      case let .dailyDetails(details) = p.payload else { return nil }
+                      case let .dailyDetails(details) = p.payload else { return gap("minute-payload") }
                 for record in details.records where DayKey(date: record.ts, offsetMinutes: file.utcOffsetMinutes) == day.dayKey {
                     guard let minute = day.dayKey.minute(of: record.ts, offsetMinutes: file.utcOffsetMinutes),
-                          record.ts == day.dayKey.start(offsetMinutes: file.utcOffsetMinutes).addingTimeInterval(TimeInterval(minute * 60)) else { return nil }
+                          record.ts == day.dayKey.start(offsetMinutes: file.utcOffsetMinutes).addingTimeInterval(TimeInterval(minute * 60)) else { return gap("minute-align") }
                 }
             }
             result += HealthExportMapping.minutes(day.series, namespace: namespace, eligible: true)
@@ -297,14 +302,14 @@ final class HealthExportService: ObservableObject {
         let summaries = try context.fetch(FetchDescriptor<DaySummary>()).filter { $0.bandID == id }
         let expectedSummaryIDs = Set(parsed.values.compactMap { IngestMapper.map($0).summary?.sourceFileID })
         guard Set(summaries.map(\.sourceFileID)) == expectedSummaryIDs,
-              Set(summaries.map(\.sourceFileID)).count == summaries.count else { return nil }
+              Set(summaries.map(\.sourceFileID)).count == summaries.count else { return gap("summary-set") }
         let grouped = Dictionary(grouping: summaries, by: { $0.dayIndex })
         for summariesForDay in grouped.values {
             guard let summary = summariesForDay.max(by: { $0.updatedAt < $1.updatedAt }) else { continue }
             guard let p = parsed[summary.sourceFileID],
                   let expected = IngestMapper.map(p, fileHex: summary.sourceFileID).summary,
                   expected == summary.draft,
-                  let blob = blobs.first(where: { $0.fileID == summary.sourceFileID }) else { return nil }
+                  let blob = blobs.first(where: { $0.fileID == summary.sourceFileID }) else { return gap("summary-draft") }
             let start = expected.day.start(offsetMinutes: expected.tzOffsetMinutes)
             let end = min(start.addingTimeInterval(86_400), blob.fetchedAt)
             guard end > start else { continue }
@@ -334,19 +339,19 @@ final class HealthExportService: ObservableObject {
         }
         let expectedSleeps = parsed.values.flatMap { IngestMapper.map($0).sleeps }.sorted { $0.bedTime < $1.bedTime }
         let storedSleeps = try context.fetch(FetchDescriptor<SleepRecord>()).filter { $0.bandID == id }.sorted { $0.bedTime < $1.bedTime }
-        guard expectedSleeps.count == storedSleeps.count else { return nil }
+        guard expectedSleeps.count == storedSleeps.count else { return gap("sleep-count") }
         let primary = IngestMapper.primaryFlags(expectedSleeps)
         for (index, sleep) in storedSleeps.enumerated() {
             let expected = expectedSleeps[index]
             guard sleep.sourceFileID == expected.sourceFileID, sleep.bedTime == expected.bedTime,
                   sleep.wakeTime == expected.wakeTime, sleep.isPrimary == primary[index],
-                  StageSegment.unpack(sleep.stageTimeline) == expected.segments else { return nil }
+                  StageSegment.unpack(sleep.stageTimeline) == expected.segments else { return gap("sleep-fields") }
         }
         for sleep in storedSleeps where sleep.isPrimary {
-            guard parsed[sleep.sourceFileID] != nil else { return nil }
+            guard parsed[sleep.sourceFileID] != nil else { return gap("sleep-parsed") }
             let stages = StageSegment.unpack(sleep.stageTimeline)
             guard sleep.stageTimeline.count % 7 == 0, sleep.bedTime < sleep.wakeTime,
-                  stages.allSatisfy({ $0.minutes > 0 && $0.start >= sleep.bedTime && $0.end <= sleep.wakeTime }) else { return nil }
+                  stages.allSatisfy({ $0.minutes > 0 && $0.start >= sleep.bedTime && $0.end <= sleep.wakeTime }) else { return gap("sleep-stages") }
             result += HealthExportMapping.sleep(stages, bed: sleep.bedTime, wake: sleep.wakeTime, namespace: namespace, eligible: true)
             // The source includes explicit start and interval for these observations. Check the
             // projection against the parsed source before exporting its timed series.
@@ -354,7 +359,7 @@ final class HealthExportService: ObservableObject {
                   sleep.hrStart == expected.hrStart, sleep.hrIntervalSeconds == expected.hrIntervalSeconds,
                   sleep.hrValues.map(Int.init) == expected.hrValues,
                   sleep.spo2Start == expected.spo2Start, sleep.spo2IntervalSeconds == expected.spo2IntervalSeconds,
-                  sleep.spo2Values.map(Int.init) == expected.spo2Values else { return nil }
+                  sleep.spo2Values.map(Int.init) == expected.spo2Values else { return gap("sleep-series") }
             for (kind, start, interval, values) in [
                 (HealthExportKind.heartRate, sleep.hrStart, sleep.hrIntervalSeconds, sleep.hrValues),
                 (.oxygen, sleep.spo2Start, sleep.spo2IntervalSeconds, sleep.spo2Values)
@@ -383,7 +388,7 @@ final class HealthExportService: ObservableObject {
             if liveIDs.insert(sample.identifier).inserted { result.append(sample) }
         }
         let sleepSamples = result.filter { $0.kind == .sleep }.sorted { $0.start < $1.start }
-        for index in sleepSamples.indices.dropFirst() where sleepSamples[index].start < sleepSamples[index - 1].end { return nil }
+        for index in sleepSamples.indices.dropFirst() where sleepSamples[index].start < sleepSamples[index - 1].end { return gap("sleep-overlap") }
         // The workout export owns heart rate within each workout window (associated to the workout),
         // so drop it from the day projection to avoid writing and storing it twice.
         let workoutWindows = try context.fetch(FetchDescriptor<Workout>()).filter { $0.bandID == id }.map { ($0.start, $0.end) }
@@ -392,7 +397,7 @@ final class HealthExportService: ObservableObject {
                 sample.kind == .heartRate && workoutWindows.contains { sample.start >= $0.0 && sample.start < $0.1 }
             }
         }
-        guard Set(result.map(\.identifier)).count == result.count else { return nil }
+        guard Set(result.map(\.identifier)).count == result.count else { return gap("dup-ids") }
         return result
     }
 
